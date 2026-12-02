@@ -1,0 +1,5 @@
+output/
+dist/
+release-assets/
+.DS_Store
+*.log

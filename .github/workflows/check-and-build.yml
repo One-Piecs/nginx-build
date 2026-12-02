@@ -1,0 +1,323 @@
+name: Check and Build Nginx
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Nginx version (e.g. 1.30.8, 1.31.10, latest-stable, latest-mainline; empty = auto-check both tracks)'
+        required: false
+        default: ''
+        type: string
+      ubuntu_versions:
+        description: 'Target Ubuntu versions (comma-separated: 20.04,22.04)'
+        required: false
+        default: '20.04,22.04'
+        type: string
+      force:
+        description: 'Force rebuild and overwrite existing GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nginx-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      has_updates: ${{ steps.resolve.outputs.has_updates }}
+      build_matrix: ${{ steps.resolve.outputs.build_matrix }}
+      release_matrix: ${{ steps.resolve.outputs.release_matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve latest versions and build matrix
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_UBUNTU_VERSIONS: ${{ inputs.ubuntu_versions }}
+          INPUT_FORCE: ${{ inputs.force }}
+          REPO: ${{ github.repository }}
+        run: |
+          chmod +x ./build.sh
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          codename_map = {"20.04": "focal", "22.04": "jammy"}
+          raw_targets = os.environ.get("INPUT_UBUNTU_VERSIONS", "").strip() or "20.04,22.04"
+          targets = []
+          seen_ubuntu = set()
+          for item in re.split(r"[\s,]+", raw_targets):
+              if not item:
+                  continue
+              if item not in codename_map:
+                  print(f"ERROR: Unsupported Ubuntu version '{item}' (expected 20.04 or 22.04)", file=sys.stderr)
+                  sys.exit(1)
+              if item not in seen_ubuntu:
+                  seen_ubuntu.add(item)
+                  targets.append((item, codename_map[item]))
+
+          if not targets:
+              targets = [("20.04", "focal"), ("22.04", "jammy")]
+
+          def run_dry_run(args):
+              proc = subprocess.run(
+                  ["bash", "./build.sh", *args, "--dry-run"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  print(proc.stdout, end="")
+                  print(proc.stderr, end="", file=sys.stderr)
+                  sys.exit(proc.returncode)
+              ver_m = re.search(r"^Nginx Version\s*:\s*(\S+)", proc.stdout, re.MULTILINE)
+              track_m = re.search(r"^Track\s*:\s*(.+)$", proc.stdout, re.MULTILINE)
+              dsc_m = re.search(r"^Source DSC\s*:\s*(\S+)", proc.stdout, re.MULTILINE)
+              if not ver_m or not track_m:
+                  print(f"ERROR: Failed to parse --dry-run output:\n{proc.stdout}", file=sys.stderr)
+                  sys.exit(1)
+              ver = ver_m.group(1).strip()
+              track = track_m.group(1).strip()
+              channel = "stable" if "Stable" in track else "mainline"
+              dsc = dsc_m.group(1).strip() if dsc_m else ""
+              return {"version": ver, "channel": channel, "track": track, "dsc": dsc}
+
+          input_version = os.environ.get("INPUT_VERSION", "").strip()
+          force = os.environ.get("INPUT_FORCE", "false").strip().lower() == "true"
+          repo = os.environ["REPO"]
+
+          if input_version:
+              candidates = [run_dry_run(["-v", input_version])]
+          else:
+              candidates = [
+                  run_dry_run(["--latest-stable"]),
+                  run_dry_run(["--latest-mainline"]),
+              ]
+
+          deduped = []
+          seen_vers = set()
+          for c in candidates:
+              if c["version"] not in seen_vers:
+                  seen_vers.add(c["version"])
+                  deduped.append(c)
+
+          build_matrix = []
+          release_matrix = []
+          summary_lines = [
+              "### Nginx Version Check Summary",
+              "",
+              "| Version | Track | Existing Release | Action |",
+              "| :--- | :--- | :--- | :--- |",
+          ]
+
+          for c in deduped:
+              ver = c["version"]
+              channel = c["channel"]
+              tag = f"v{ver}"
+              rel_check = subprocess.run(
+                  ["gh", "release", "view", tag, "-R", repo],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+              exists = rel_check.returncode == 0
+              should_build = force or (not exists)
+              status_str = f"`{tag}` exists" if exists else "Not found"
+              action_str = (
+                  "Rebuild (force)" if (exists and force)
+                  else ("Build & Release" if should_build else "Skip (already released)")
+              )
+              summary_lines.append(f"| `{ver}` | {c['track']} | {status_str} | {action_str} |")
+
+              if should_build:
+                  release_matrix.append({"version": ver, "channel": channel})
+                  for ubuntu, codename in targets:
+                      build_matrix.append({
+                          "version": ver,
+                          "channel": channel,
+                          "ubuntu": ubuntu,
+                          "codename": codename,
+                      })
+
+          has_updates = "true" if build_matrix else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"has_updates={has_updates}\n")
+              f.write("build_matrix=" + json.dumps(build_matrix, separators=(",", ":")) + "\n")
+              f.write("release_matrix=" + json.dumps(release_matrix, separators=(",", ":")) + "\n")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(summary_lines) + "\n")
+
+          print(f"has_updates={has_updates}")
+          print(f"build_matrix={json.dumps(build_matrix)}")
+          print(f"release_matrix={json.dumps(release_matrix)}")
+          PY
+
+  build:
+    needs: check
+    if: ${{ needs.check.outputs.has_updates == 'true' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.check.outputs.build_matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and offline-verify Nginx ${{ matrix.version }} (Ubuntu ${{ matrix.ubuntu }})
+        env:
+          APT_MIRROR: ''
+          DOCKER_BUILDER: default
+        run: |
+          chmod +x ./build.sh
+          ./build.sh -v "${{ matrix.version }}" -c "${{ matrix.channel }}" "${{ matrix.ubuntu }}"
+
+      - name: Package release artifacts
+        run: |
+          set -euo pipefail
+          VER="${{ matrix.version }}"
+          UBUNTU="${{ matrix.ubuntu }}"
+          CODENAME="${{ matrix.codename }}"
+          OUT_DIR="output/nginx-${VER}/ubuntu${UBUNTU}-${CODENAME}"
+          TAR_NAME="nginx-${VER}-ubuntu${UBUNTU}-${CODENAME}-amd64.tar.gz"
+
+          rm -rf dist
+          mkdir -p dist
+
+          tar -czf "dist/${TAR_NAME}" -C "output/nginx-${VER}" "ubuntu${UBUNTU}-${CODENAME}"
+          (cd dist && sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256")
+
+          cp "${OUT_DIR}/nginx_${VER}-"*"~${CODENAME}_amd64.deb" dist/
+          cp "${OUT_DIR}/BUILD_INFO.txt" "dist/BUILD_INFO-ubuntu${UBUNTU}-${CODENAME}.txt"
+          ls -lh dist/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nginx-${{ matrix.version }}-ubuntu${{ matrix.ubuntu }}-${{ matrix.codename }}
+          path: dist/
+          retention-days: 14
+
+  release:
+    needs: [check, build]
+    if: ${{ needs.check.outputs.has_updates == 'true' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.check.outputs.release_matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts for Nginx ${{ matrix.version }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nginx-${{ matrix.version }}-ubuntu*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ matrix.version }}
+          CHANNEL: ${{ matrix.channel }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          (cd release-assets && rm -f SHA256SUMS.txt && sha256sum * > SHA256SUMS.txt)
+
+          if [ "${CHANNEL}" = "stable" ]; then
+            TRACK_LABEL="Stable version (稳定版本)"
+            TITLE="nginx ${VER} (Stable version / 稳定版本)"
+            RELEASE_FLAG="--latest"
+          else
+            TRACK_LABEL="Mainline version (主线版本)"
+            TITLE="nginx ${VER} (Mainline version / 主线版本)"
+            RELEASE_FLAG="--prerelease"
+          fi
+
+          python3 - <<'PY' > release-notes.md
+          import glob
+          import os
+          import re
+
+          ver = os.environ["VER"]
+          channel = os.environ["CHANNEL"]
+          track_label = (
+              "Stable version (稳定版本)"
+              if channel == "stable"
+              else "Mainline version (主线版本)"
+          )
+
+          lines = [
+              f"## Nginx {ver} — {track_label}",
+              "",
+              "Built for **Ubuntu 20.04 (`focal`)** and **Ubuntu 22.04 (`jammy`)** `x86_64` (`amd64`) using official `nginx.org` Debian packaging rules, and verified with offline (`--network none`) `dpkg -i` + `nginx -t`.",
+              "",
+              "### Offline / Dependency-Safe Install (Recommended)",
+              "",
+              "Each `.tar.gz` bundle contains `nginx_*.deb`, `nginx-dbg_*.deb`, all third-party runtime dependencies in `deps/*.deb` (excluding core OS `libc6`), `SHA256SUMS`, and `BUILD_INFO.txt`.",
+              "",
+              "```bash",
+              f"# Ubuntu 20.04 (focal):",
+              f"tar -xzf nginx-{ver}-ubuntu20.04-focal-amd64.tar.gz && cd ubuntu20.04-focal",
+              "sha256sum -c SHA256SUMS",
+              f"sudo dpkg -i deps/*.deb nginx_{ver}-*~focal_amd64.deb",
+              "",
+              f"# Ubuntu 22.04 (jammy):",
+              f"tar -xzf nginx-{ver}-ubuntu22.04-jammy-amd64.tar.gz && cd ubuntu22.04-jammy",
+              "sha256sum -c SHA256SUMS",
+              f"sudo dpkg -i deps/*.deb nginx_{ver}-*~jammy_amd64.deb",
+              "```",
+              "",
+              "### Online Install (Single `.deb`)",
+              "",
+              "```bash",
+              f"sudo apt update && sudo apt install ./nginx_{ver}-*~focal_amd64.deb   # Ubuntu 20.04",
+              f"sudo apt update && sudo apt install ./nginx_{ver}-*~jammy_amd64.deb   # Ubuntu 22.04",
+              "```",
+              "",
+              "### Build & Dependency Summary",
+              "",
+          ]
+
+          for path in sorted(glob.glob("release-assets/BUILD_INFO-*.txt")):
+              name = os.path.basename(path)
+              with open(path, "r", encoding="utf-8", errors="replace") as f:
+                  text = f.read()
+              dep_m = re.search(r"^\s*Depends:\s*(.+)$", text, re.MULTILINE)
+              nginx_v_m = re.search(r"=== NGINX -V ===\n(.*?)(?:\n=== |\Z)", text, re.DOTALL)
+              lines.append(f"#### `{name}`")
+              if dep_m:
+                  lines.append(f"- **Depends**: `{dep_m.group(1).strip()}`")
+              if nginx_v_m:
+                  lines.append("```text")
+                  lines.append(nginx_v_m.group(1).strip())
+                  lines.append("```")
+              lines.append("")
+
+          print("\n".join(lines))
+          PY
+
+          if gh release view "v${VER}" -R "${REPO}" >/dev/null 2>&1; then
+            gh release upload "v${VER}" release-assets/* --clobber -R "${REPO}"
+            gh release edit "v${VER}" --title "${TITLE}" --notes-file release-notes.md "${RELEASE_FLAG}" -R "${REPO}"
+          else
+            gh release create "v${VER}" release-assets/* --target "${TARGET_SHA}" --title "${TITLE}" --notes-file release-notes.md "${RELEASE_FLAG}" -R "${REPO}"
+          fi
